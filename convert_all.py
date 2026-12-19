@@ -345,20 +345,15 @@ def main() -> None:
             try:
                 good = meshes.process_car(car_name=car, game_dir=str(game), pcarstools=str(TOOLS_EXE),
                                           work_dir=str(work), cars_dir=str(out),
-                                          cleanup=not args.keep_work)
+                                          cleanup=not args.keep_work, usd=not args.no_usd)
             except Exception as exc:
                 print(f"    [ERROR] {car}: {type(exc).__name__}: {exc}")
                 good = False
             (mesh_ok if good else mesh_failed).append(car)
 
-    usd_ok = []
     if not args.no_meshes and not args.no_usd:
         usd = load("svj_usd")
-        if usd.available():
-            step(f"Writing OpenUSD copies of the models (spec 22.10): {len(mesh_ok)} cars")
-            usd_ok = [c for c, st in usd.convert_all(out, cars=mesh_ok) if st == "ok"]
-            print(f"  {len(usd_ok)}/{len(mesh_ok)} cars use a USD asset, the GLB is its preview")
-        else:
+        if not usd.available():
             print("  [NOTE] usd-core is not installed (pip install usd-core): the GLB stays the model asset")
 
     step("Validating against the SVJ schema")

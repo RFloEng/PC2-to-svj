@@ -1,5 +1,5 @@
 """Part-name vocabulary of the SVJ standard (spec 24.2).
-Vendored from RFloEng/SVJ-standard-vehicle-json tools/ (Apache-2.0); regenerate with vendor_svj_migrate.py."""
+Vendored from RFloEng/SVJ-standard-vehicle-json svj-py/svj/ (Apache-2.0); regenerate with vendor_svj_migrate.py."""
 import re
 
 _SIDE_SUFFIX = {"fl": "fl", "lf": "fl", "fr": "fr", "rf": "fr", "rl": "rl", "lr": "rl", "lb": "rl", "rr": "rr", "rb": "rr",

@@ -279,26 +279,28 @@ def _apply_vhf(svj: dict, vhf_data: Optional[dict]) -> None:
 
 def _update_svj_assets(svj_path: str, car_name: str, glb_uri: str,
                         vhf_data: Optional[dict] = None,
-                        svj_nodes: Optional[List[str]] = None):
+                        svj_nodes: Optional[List[str]] = None,
+                        usd_uri: Optional[str] = None):
     """
-    Update the assets.meshes section in a .svj.json file to reference the GLB,
-    bind the GLB's SVJ nodes, and backfill chassis geometry from the VHF
-    where it's still missing.
+    Update the assets.meshes section in a .svj.json file to reference the model,
+    bind its SVJ nodes, and backfill chassis geometry from the VHF
+    where it's still missing. With an OpenUSD file the entry points at it and the
+    GLB, written from the same scene, is its `preview` (spec 22.10).
     """
     with open(svj_path, encoding="utf-8") as f:
         svj = json.load(f)
 
     # Schema requires ^[a-z0-9_]+$; car names like 'porsche_935-78' have hyphens
     mesh_id = re.sub(r"[^a-z0-9_]", "_", car_name.lower())
-    svj["assets"] = {
-        "meshes": [
-            {
-                "id":          mesh_id,
-                "uri":         glb_uri,
-                "description": f"{svj.get('_metadata', {}).get('_source_game') or 'Project CARS'} vehicle mesh (auto-extracted, LOD-A)",
-            }
-        ]
+    entry = {
+        "id":          mesh_id,
+        "uri":         usd_uri or glb_uri,
+        "description": f"{svj.get('_metadata', {}).get('_source_game') or 'Project CARS'} vehicle "
+                       f"{'model' if usd_uri else 'mesh'} (auto-extracted, LOD-A)",
     }
+    if usd_uri:
+        entry["format"], entry["preview"] = "usd", glb_uri
+    svj["assets"] = {"meshes": [entry]}
     apply_bindings(svj, mesh_id, svj_nodes or [])
     declare_glb_axes(svj)
     _apply_vhf(svj, vhf_data)
@@ -415,6 +417,7 @@ def process_car(
     work_dir:    str,
     cars_dir:    str,
     cleanup:     bool = True,
+    usd:         bool = True,
 ) -> bool:
     """
     Full pipeline for one car. Returns True on success.
@@ -482,7 +485,13 @@ def process_car(
         print(f"    [WARN] no {livery_bff.name}; livery '{livery['name']}' not applied")
         livery = None
 
-    svj_nodes = convert_car_to_glb(car_name, str(meb_dir), str(glb_out), tex_dirs, livery)
+    # The GLB and the OpenUSD file are both written from the meshes read here, neither from the other.
+    usd_out = car_out / f"{car_name}.usdz"
+    want_usd = usd and _meb2glb_mod._load_usd_writer() is not None
+    if not want_usd and usd_out.exists():
+        usd_out.unlink()                       # a stale copy from an earlier run must not outlive its GLB
+    svj_nodes = convert_car_to_glb(car_name, str(meb_dir), str(glb_out), tex_dirs, livery,
+                                   str(usd_out) if want_usd else None)
     if not svj_nodes:
         return False
 
@@ -511,8 +520,9 @@ def process_car(
     if svj_path.is_file():
         # The GLB sits next to the SVJ, so the URI is just its file name
         glb_rel = glb_out.name
-        _update_svj_assets(str(svj_path), car_name, glb_rel, vhf_data, svj_nodes)
-        print(f"    SVJ updated: assets.meshes -> {glb_rel}")
+        _update_svj_assets(str(svj_path), car_name, glb_rel, vhf_data, svj_nodes,
+                           usd_out.name if want_usd else None)
+        print(f"    SVJ updated: assets.meshes -> {usd_out.name if want_usd else glb_rel}")
         if collision:
             with open(svj_path, encoding="utf-8") as f:
                 svj = json.load(f)

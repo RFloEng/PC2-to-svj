@@ -139,7 +139,7 @@ except ImportError:
 # Directory / file helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-SVJ_VERSION = "0.112"
+SVJ_VERSION = "0.120"
 _migrator = None
 
 
@@ -2618,7 +2618,20 @@ def apply_collision_sidecar(svj: Dict, svj_path: Any) -> Optional[Dict[str, int]
         data = json.loads(side.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return _collision_mod.apply_collision(svj, data)
+    # The collision data is built in SAE J670 (spec 0.108 and earlier). A file that is already in ISO 8855
+    # (the mesh step runs after the physics file was written) goes to SAE for this, then back.
+    _load_migrator()
+    from svj_migrate import frame
+    iso = frame.frame_of(svj) == frame.ISO
+    if iso:
+        sae, _notes = frame.convert(svj, frame.SAE)
+        svj.clear()
+        svj.update(sae)
+    counts = _collision_mod.apply_collision(svj, data)
+    if iso:
+        to_iso_8855(svj)
+        finish_v111(svj)
+    return counts
 
 
 # The extracted GLBs are Y up with -Z forward (glTF/Blender); the physics stays SAE J670 (spec 22.4).
@@ -2683,10 +2696,12 @@ def finish_v111(svj: Dict) -> None:
             b["inertia"] = {"Ixx": round(ixz, 4), "Iyy": round(m * r * r / 2, 4), "Izz": round(ixz, 4),
                             "Ixy": 0.0, "Ixz": 0.0, "Iyz": 0.0}
             b["_inertia_source"] = "estimated: axle tube of the track length, 6 cm radius"
+            b["x_inertia_estimated"] = True
         else:                                                 # an upright: a compact lump
             i = round(0.4 * m * 0.12 ** 2, 4)
             b["inertia"] = {"Ixx": i, "Iyy": i, "Izz": i, "Ixy": 0.0, "Ixz": 0.0, "Iyz": 0.0}
             b["_inertia_source"] = "estimated: solid sphere of 12 cm radius"
+            b["x_inertia_estimated"] = True
     # chassis remainder (composite minus the listed bodies) must be positive definite and satisfy the triangle inequality
     M, cg, comp = ch.get("mass_total"), ch.get("center_of_gravity"), _inertia_matrix(ch.get("inertia"))
     bodies = [b for b in ch.get("mass_bodies", []) if isinstance(b.get("mass"), (int, float)) and b["mass"] > 0

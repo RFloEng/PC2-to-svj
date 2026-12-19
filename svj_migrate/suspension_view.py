@@ -24,7 +24,7 @@ import math
 import re
 import sys
 
-from .multibody_check import infer_joint_types
+from .multibody import infer_joint_types
 
 SPECIAL = ("x_", "_")
 Q_ID = [0.0, 0.0, 0.0, 1.0]

@@ -374,38 +374,40 @@ def _load_spec_pngs(dds_path: str) -> Optional[Tuple[bytes, bytes]]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Core GLB builder
+# Scene: the model read once from the game files (shared by the GLB and USD writers)
 # ─────────────────────────────────────────────────────────────────────────────
+#
+# build_scene() reads the .meb meshes, the .bmt materials and the textures and returns a plain
+# description of the car in glTF axes (right-handed, +X right, -Z forward, origin at the front
+# axle). write_glb() and svj_usd.write_usd() each write that description straight to their own
+# format: neither one is made by converting the other file.
+#
+#   scene = {"name": str,
+#            "images":    [PNG bytes],
+#            "materials": [{"name", "color": [r, g, b, a], "base_image", "metallic", "roughness",
+#                           "rough_image", "normal_image", "spec_image", "blend"}],
+#            "parts":     [{"name", "translation", "rotation", "scale", "pos", "nrm", "uv", "uv_livery",
+#                           "prims": [{"material", "tris", "livery"}]}],
+#            "groups":    {svj node name: [part index]}}
 
-def _make_glb_from_mebs(
+def build_scene(
     meb_paths: List[str],
     car_name: str,
     texture_search_dirs: Optional[List[str]] = None,
     node_transforms: Optional[Dict[str, Transform]] = None,
     livery: Optional[dict] = None,
-) -> Optional[gltf.GLTF2]:
+) -> Optional[dict]:
     """
-    Parse a list of .meb files and return a pygltflib GLTF2 object.
+    Parse a list of .meb files into a scene (see above). Returns None if no valid geometry was parsed.
 
-    If texture_search_dirs is provided and Pillow is available, DDS diffuse
-    textures are embedded as PNGs and applied via PBR materials.
-
-    node_transforms (from parse_vhf_transforms) places each part; parts with
+    If texture_search_dirs is provided and Pillow is available, DDS textures are decoded to PNG and
+    used by the materials. node_transforms (from parse_vhf_transforms) places each part; parts with
     no entry keep the identity transform.
-
-    Each .meb becomes one Mesh with one Primitive per material submesh.
-    Returns None if no valid geometry was parsed.
     """
     node_transforms = node_transforms or {}
-    bin_data = bytearray()
-
-    accessors:    List[gltf.Accessor]   = []
-    buffer_views: List[gltf.BufferView] = []
-    meshes:       List[gltf.Mesh]       = []
-    nodes:        List[gltf.Node]       = []
-    materials:    List[gltf.Material]   = []
-    images:       List[gltf.Image]      = []
-    textures_:    List[gltf.Texture]    = []
+    images: List[bytes] = []
+    materials: List[dict] = []
+    parts: List[dict] = []
 
     # ── Texture map ───────────────────────────────────────────────────────────
     tex_map: Dict[str, Dict[str, str]] = {}   # bmt_stem → {slot: dds_path}
@@ -416,46 +418,35 @@ def _make_glb_from_mebs(
             tex_map = _build_texture_map(dirs)
             dds_idx = _dds_index(dirs)
 
-    # ── Image embedding (each source image embedded once per GLB) ────────────
+    # ── Images (each source image is stored once) ─────────────────────────────
     tex_cache: Dict[Tuple[str, str], Optional[int]] = {}
 
-    def _embed(png_bytes: bytes) -> int:
-        """Store a PNG in the binary buffer; return its glTF texture index."""
-        png_offset = len(bin_data)
-        bin_data.extend(png_bytes)
-        while len(bin_data) % 4:
-            bin_data.append(0)
-        buffer_views.append(gltf.BufferView(buffer=0, byteOffset=png_offset,
-                                            byteLength=len(png_bytes)))
-        images.append(gltf.Image(mimeType="image/png",
-                                 bufferView=len(buffer_views) - 1))
-        textures_.append(gltf.Texture(source=len(images) - 1))
-        return len(textures_) - 1
+    def _add_image(png_bytes: bytes) -> int:
+        images.append(png_bytes)
+        return len(images) - 1
 
     def _cached(path: str, kind: str, loader) -> Optional[int]:
         key = (path.lower(), kind)
         if key not in tex_cache:
             data = loader(path)
-            tex_cache[key] = _embed(data) if data else None
+            tex_cache[key] = _add_image(data) if data else None
         return tex_cache[key]
 
     def _spec_textures(path: str) -> Tuple[Optional[int], Optional[int]]:
         key = (path.lower(), "spec")
         if key not in tex_cache:
             pair = _load_spec_pngs(path)
-            tex_cache[key] = (_embed(pair[0]), _embed(pair[1])) if pair else None
+            tex_cache[key] = (_add_image(pair[0]), _add_image(pair[1])) if pair else None
         return tex_cache[key] or (None, None)
 
-    used_specular_ext = [False]
-
-    # ── Cache: material name → glTF material index ───────────────────────────
+    # ── Cache: material name → material index ────────────────────────────────
     mat_cache: Dict[str, int] = {}
     livery_mats = (livery or {}).get("materials", {})
     livery_texs = (livery or {}).get("textures", {})
     livery_mat_idx: set = set()   # materials whose diffuse is a livery atlas
 
     def _get_or_create_material(mat_name: str) -> int:
-        """Return (or create) a glTF material index for a .mtx material name."""
+        """Return (or create) a material index for a .mtx material name."""
         key = mat_name.lower()
         if key in mat_cache:
             return mat_cache[key]
@@ -485,7 +476,7 @@ def _make_glb_from_mebs(
                     embedded_color = _NEUTRAL_PAINT
                 elif max(_probe.size) < _MIN_TEXTURE_SIZE:
                     # Too small (pCARS2 solid-color paint swatch etc.) — sample the
-                    # dominant colour and use it as a PBR baseColorFactor instead.
+                    # dominant colour and use it as a flat colour instead.
                     px = np.asarray(_probe.convert("RGBA"), dtype=np.float32)
                     embedded_color = tuple(float(c) for c in px.reshape(-1, 4).mean(0) / 255.0)
                 else:
@@ -498,64 +489,36 @@ def _make_glb_from_mebs(
         if "specularTexture" in slots:
             spec_color_idx, rough_idx = _spec_textures(slots["specularTexture"])
 
-        def _finish(mat: "gltf.Material") -> None:
-            if normal_idx is not None:
-                mat.normalTexture = gltf.NormalMaterialTexture(index=normal_idx)
-            if rough_idx is not None:
-                mat.pbrMetallicRoughness.metallicRoughnessTexture = gltf.TextureInfo(index=rough_idx)
-                mat.pbrMetallicRoughness.roughnessFactor = 1.0
-            if spec_color_idx is not None:
-                # Specular colour as a reflectance mask over the default
-                # dielectric F0 (0.04): black = no reflection, white = default.
-                # The game's values are artistic intensities, not physical F0.
-                mat.extensions = {"KHR_materials_specular": {
-                    "specularColorTexture": {"index": spec_color_idx},
-                }}
-                used_specular_ext[0] = True
-
-        # Build the PBR material
         is_glass = any(k in mtx_stem for k in ("glass", "window", "screen", "visor"))
         if tex_idx is not None:
-            pbr = gltf.PbrMetallicRoughness(
-                baseColorTexture=gltf.TextureInfo(index=tex_idx),
-                baseColorFactor=[1.0, 1.0, 1.0, 0.3 if is_glass else 1.0],
-                metallicFactor=0.0,
-                roughnessFactor=0.05 if is_glass else 0.7,
-            )
-            mat = gltf.Material(
-                name=mtx_stem,
-                pbrMetallicRoughness=pbr,
-                doubleSided=True,
-                alphaMode="BLEND" if is_glass else "OPAQUE",
-            )
-            _finish(mat)
+            mat = {"name": mtx_stem, "color": [1.0, 1.0, 1.0, 0.3 if is_glass else 1.0], "base_image": tex_idx,
+                   "metallic": 0.0, "roughness": 0.05 if is_glass else 0.7, "blend": is_glass}
+            finish = True
         else:
-            # Solid-color fallback: use sampled colour from tiny texture OR defaults
+            # Solid-colour fallback: sampled colour from a tiny texture, or defaults
             if embedded_color is not None:
                 r, g, b, a = embedded_color
             else:
                 r, g, b, a = _default_color_for(mtx_stem)
-            is_paint = ("paint" in mtx_stem or "body" in mtx_stem
-                        or "livery" in mtx_stem)
+            is_paint = ("paint" in mtx_stem or "body" in mtx_stem or "livery" in mtx_stem)
             if is_glass:
                 metallic, roughness, a = 0.0, 0.05, 0.3
             elif is_paint or embedded_color is not None:
                 metallic, roughness = _PAINT_METALLIC, _PAINT_ROUGHNESS
             else:
                 metallic, roughness = 0.05, 0.6
-            pbr = gltf.PbrMetallicRoughness(
-                baseColorFactor=[r, g, b, a],
-                metallicFactor=metallic,
-                roughnessFactor=roughness,
-            )
-            mat = gltf.Material(
-                name=mtx_stem,
-                pbrMetallicRoughness=pbr,
-                doubleSided=True,
-                alphaMode="BLEND" if is_glass else "OPAQUE",
-            )
-            if not is_glass:
-                _finish(mat)
+            mat = {"name": mtx_stem, "color": [r, g, b, a], "base_image": None,
+                   "metallic": metallic, "roughness": roughness, "blend": is_glass}
+            finish = not is_glass
+        if finish:
+            mat["normal_image"] = normal_idx
+            if rough_idx is not None:
+                mat["rough_image"] = rough_idx
+                mat["roughness"] = 1.0
+            if spec_color_idx is not None:
+                # Specular colour as a reflectance mask over the default dielectric F0 (0.04): black = no
+                # reflection, white = default. The game's values are artistic intensities, not physical F0.
+                mat["spec_image"] = spec_color_idx
 
         materials.append(mat)
         idx = len(materials) - 1
@@ -564,35 +527,12 @@ def _make_glb_from_mebs(
         mat_cache[key] = idx
         return idx
 
-    # ── Buffer helpers ────────────────────────────────────────────────────────
-    def _add_bv(data: bytes, target: int) -> int:
-        offset = len(bin_data)
-        bin_data.extend(data)
-        while len(bin_data) % 4:
-            bin_data.append(0)
-        bv = gltf.BufferView(buffer=0, byteOffset=offset,
-                              byteLength=len(data), target=target)
-        buffer_views.append(bv)
-        return len(buffer_views) - 1
-
-    def _add_acc(bv_idx: int, comp_type: int, count: int,
-                 acc_type: str, mn=None, mx=None) -> int:
-        acc = gltf.Accessor(bufferView=bv_idx, byteOffset=0,
-                             componentType=comp_type, count=count, type=acc_type)
-        if mn is not None:
-            acc.min = [float(x) for x in mn]
-        if mx is not None:
-            acc.max = [float(x) for x in mx]
-        accessors.append(acc)
-        return len(accessors) - 1
-
-    # Front axle (raw z, negative = forward): the GLB origin is moved there so
-    # it matches SVJ's origin (front-axle midpoint on the ground).
+    # Front axle (raw z, negative = forward): the origin is moved there so it matches
+    # SVJ's origin (front-axle midpoint on the ground).
     front_z = [xf[0][2] for name, xf in node_transforms.items()
                if re.search(r"_wheel_(lf|rf)(?:_|$)", name)]
     z_front = sum(front_z) / len(front_z) if front_z else 0.0
 
-    ok_count = 0
     for meb_path in meb_paths:
         part_name = Path(meb_path).stem
         try:
@@ -609,7 +549,6 @@ def _make_glb_from_mebs(
             print(f"    [SKIP] {part_name}: no geometry")
             continue
 
-        # ── Vertex data (shared across all submesh primitives) ────────────────
         # pCARS2 mesh space is Y-up, X to the LEFT, Z to the rear: a left-handed
         # frame (checked on the driver's side: left-hand-drive cars have the
         # steering wheel at +X, the British right-hand-drive ones at -X).
@@ -627,80 +566,49 @@ def _make_glb_from_mebs(
             pos_np[bad_vert] = pos_np[~bad_vert].mean(axis=0)
             print(f"    [WARN] {part_name}: {int(bad_vert.sum())} non-finite vertices; "
                   f"their triangles are dropped")
-        pos_gl = np.column_stack([-pos_np[:, 0],
-                                    pos_np[:, 1],
-                                    pos_np[:, 2]]).astype(np.float32)
-        bv_pos = _add_bv(pos_gl.tobytes(), gltf.ARRAY_BUFFER)
-        acc_pos = _add_acc(bv_pos, gltf.FLOAT, len(pos), "VEC3",
-                           pos_gl.min(axis=0).tolist(),
-                           pos_gl.max(axis=0).tolist())
+        pos_gl = np.column_stack([-pos_np[:, 0], pos_np[:, 1], pos_np[:, 2]]).astype(np.float32)
 
-        acc_nrm: Optional[int] = None
+        nrm_gl = None
         if nrm:
             nrm_np = np.nan_to_num(np.array(nrm, dtype=np.float32))
-            nrm_gl = np.column_stack([-nrm_np[:, 0],
-                                        nrm_np[:, 1],
-                                        nrm_np[:, 2]]).astype(np.float32)
-            bv_nrm = _add_bv(nrm_gl.tobytes(), gltf.ARRAY_BUFFER)
-            acc_nrm = _add_acc(bv_nrm, gltf.FLOAT, len(nrm), "VEC3")
+            nrm_gl = np.column_stack([-nrm_np[:, 0], nrm_np[:, 1], nrm_np[:, 2]]).astype(np.float32)
 
-        acc_uv: Optional[int] = None
-        if uvs:
-            uv_np = np.array(uvs, dtype=np.float32)
-            # pCARS2 UVs are already top-down (V=0 at the top of the DDS), the
-            # same as glTF, so no V flip (checked by overlaying the interior UVs
-            # on its atlas).
-            bv_uv = _add_bv(uv_np.tobytes(), gltf.ARRAY_BUFFER)
-            acc_uv = _add_acc(bv_uv, gltf.FLOAT, len(uvs), "VEC2")
+        # pCARS2 UVs are already top-down (V=0 at the top of the DDS), the same as glTF
+        # (checked by overlaying the interior UVs on its atlas). The USD writer flips V.
+        uv_np = np.array(uvs, dtype=np.float32) if uvs else None
 
-        # Livery atlases are laid out on the second UV set (TEXCOORD[2]); the
-        # first set tiles the detail/weave texture and would repeat the livery
-        # in tiny copies. Only meshes that have that set switch over.
-        acc_uv_liv: Optional[int] = None
+        # Livery atlases are laid out on the second UV set (TEXCOORD[2]); the first set
+        # tiles the detail/weave texture and would repeat the livery in tiny copies.
+        # Only meshes that have that set switch over.
+        uv_liv = None
         uvs_liv = m.uvs(2) if livery_mat_idx or livery else []
         if uvs_liv and len(uvs_liv) == len(pos):
-            bv_ul = _add_bv(np.array(uvs_liv, dtype=np.float32).tobytes(), gltf.ARRAY_BUFFER)
-            acc_uv_liv = _add_acc(bv_ul, gltf.FLOAT, len(uvs_liv), "VEC2")
+            uv_liv = np.array(uvs_liv, dtype=np.float32)
 
-        # ── One Primitive per material submesh ────────────────────────────────
-        primitives: List[gltf.Primitive] = []
+        # ── One primitive per material submesh ────────────────────────────────
+        prims: List[dict] = []
         total_tris = 0
         for mat_name, face_list in m.index_buffers:
             if len(face_list) < 3:
                 continue
-            # Ensure triangle-aligned length
-            n = (len(face_list) // 3) * 3
+            n = (len(face_list) // 3) * 3                 # triangle-aligned length
             tris = np.array(face_list[:n], dtype=np.uint16).reshape(-1, 3)
             if bad_vert.any():
                 tris = tris[~bad_vert[tris].any(axis=1)]
                 n = tris.size
                 if n < 3:
                     continue
-            idx_np = np.ascontiguousarray(tris[:, ::-1]).ravel()
-            bv_idx = _add_bv(idx_np.tobytes(), gltf.ELEMENT_ARRAY_BUFFER)
-            acc_idx = _add_acc(bv_idx, gltf.UNSIGNED_SHORT, n, "SCALAR")
-
             mat_idx = _get_or_create_material(mat_name)
-
-            attrs = gltf.Attributes(POSITION=acc_pos)
-            if acc_nrm is not None:
-                attrs.NORMAL = acc_nrm
-            if acc_uv_liv is not None and mat_idx in livery_mat_idx:
-                attrs.TEXCOORD_0 = acc_uv_liv
-            elif acc_uv is not None:
-                attrs.TEXCOORD_0 = acc_uv
-            prim = gltf.Primitive(attributes=attrs, indices=acc_idx,
-                                   mode=gltf.TRIANGLES, material=mat_idx)
-            primitives.append(prim)
+            prims.append({"material": mat_idx, "tris": np.ascontiguousarray(tris[:, ::-1]),
+                          "livery": uv_liv is not None and mat_idx in livery_mat_idx})
             total_tris += n // 3
 
-        if not primitives:
+        if not prims:
             print(f"    [SKIP] {part_name}: no valid primitives")
             continue
 
-        mesh = gltf.Mesh(name=part_name, primitives=primitives)
-        meshes.append(mesh)
-        node = gltf.Node(name=part_name, mesh=len(meshes) - 1)
+        part = {"name": part_name, "translation": None, "rotation": None, "scale": None,
+                "pos": pos_gl, "nrm": nrm_gl, "uv": uv_np, "uv_livery": uv_liv, "prims": prims}
         xf = node_transforms.get(part_name.lower())
         if xf:
             (tx, ty, tz), (qx, qy, qz, qw), s = xf
@@ -708,63 +616,151 @@ def _make_glb_from_mebs(
             # a rotation about axis (ax,ay,az) becomes one about (ax,-ay,-az).
             t = [-tx, ty, tz - z_front]
             if any(abs(v) > 1e-9 for v in t):
-                node.translation = t
+                part["translation"] = t
             if any(abs(v) > 1e-9 for v in (qx, qy, qz)):
-                node.rotation = [qx, -qy, -qz, qw]
+                part["rotation"] = [qx, -qy, -qz, qw]
             if abs(s - 1.0) > 1e-9:
-                node.scale = [s, s, s]
+                part["scale"] = s
         elif abs(z_front) > 1e-9:
-            node.translation = [0.0, 0.0, -z_front]
-        nodes.append(node)
-        ok_count += 1
-        tex_info = f"  ({len([p for p in primitives if p.material is not None])} textured)" if tex_map else ""
+            part["translation"] = [0.0, 0.0, -z_front]
+        parts.append(part)
+        tex_info = f"  ({len([p for p in prims if materials[p['material']].get('base_image') is not None])} textured)" if tex_map else ""
         print(f"    {part_name}: {len(pos)} verts, {total_tris} tris{tex_info}")
 
-    if ok_count == 0:
+    if not parts:
         return None
 
-    # ── Group parts under SVJ-named nodes (spec §22.5) ───────────────────────
-    # SVJ visual bindings refer to glTF nodes by name (SVJ::body::chassis,
-    # SVJ::wheel::wheel_fl, ...). Group nodes carry no transform; each part
+    # Group the parts under SVJ-named nodes (spec §22.5): SVJ visual bindings refer to nodes by
+    # name (SVJ::body::chassis, SVJ::wheel::wheel_fl, ...). Groups carry no transform; each part
     # keeps its own placement from the .vhf.
     groups: Dict[str, List[int]] = {}
-    for i, n in enumerate(nodes):
-        groups.setdefault(svj_node_for(n.name), []).append(i)
+    for i, p in enumerate(parts):
+        groups.setdefault(svj_node_for(p["name"]), []).append(i)
+    return {"name": car_name, "images": images, "materials": materials, "parts": parts, "groups": groups}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GLB writer (straight from the scene)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def write_glb(scene: dict, out_path: str) -> List[str]:
+    """Write the scene as a binary glTF 2.0 file; returns the SVJ node names it contains."""
+    bin_data = bytearray()
+    accessors:    List[gltf.Accessor]   = []
+    buffer_views: List[gltf.BufferView] = []
+    meshes:       List[gltf.Mesh]       = []
+    nodes:        List[gltf.Node]       = []
+    materials:    List[gltf.Material]   = []
+    images:       List[gltf.Image]      = []
+    textures_:    List[gltf.Texture]    = []
+
+    def _add_bv(data: bytes, target: Optional[int] = None) -> int:
+        offset = len(bin_data)
+        bin_data.extend(data)
+        while len(bin_data) % 4:
+            bin_data.append(0)
+        buffer_views.append(gltf.BufferView(buffer=0, byteOffset=offset, byteLength=len(data), target=target))
+        return len(buffer_views) - 1
+
+    def _add_acc(bv_idx: int, comp_type: int, count: int, acc_type: str, mn=None, mx=None) -> int:
+        acc = gltf.Accessor(bufferView=bv_idx, byteOffset=0, componentType=comp_type, count=count, type=acc_type)
+        if mn is not None:
+            acc.min = [float(x) for x in mn]
+        if mx is not None:
+            acc.max = [float(x) for x in mx]
+        accessors.append(acc)
+        return len(accessors) - 1
+
+    tex_of: Dict[int, int] = {}          # scene image → glTF texture, embedded when first used
+
+    def _texture(image: int) -> int:
+        if image not in tex_of:
+            bv = _add_bv(scene["images"][image])
+            images.append(gltf.Image(mimeType="image/png", bufferView=bv))
+            textures_.append(gltf.Texture(source=len(images) - 1))
+            tex_of[image] = len(textures_) - 1
+        return tex_of[image]
+
+    used_specular = False
+    mat_of: Dict[int, int] = {}
+
+    def _material(i: int) -> int:
+        nonlocal used_specular
+        if i in mat_of:
+            return mat_of[i]
+        s = scene["materials"][i]
+        pbr = gltf.PbrMetallicRoughness(baseColorFactor=list(s["color"]), metallicFactor=s["metallic"],
+                                        roughnessFactor=s["roughness"])
+        if s.get("base_image") is not None:
+            pbr.baseColorTexture = gltf.TextureInfo(index=_texture(s["base_image"]))
+        mat = gltf.Material(name=s["name"], pbrMetallicRoughness=pbr, doubleSided=True,
+                            alphaMode="BLEND" if s["blend"] else "OPAQUE")
+        if s.get("normal_image") is not None:
+            mat.normalTexture = gltf.NormalMaterialTexture(index=_texture(s["normal_image"]))
+        if s.get("rough_image") is not None:
+            pbr.metallicRoughnessTexture = gltf.TextureInfo(index=_texture(s["rough_image"]))
+        if s.get("spec_image") is not None:
+            mat.extensions = {"KHR_materials_specular": {"specularColorTexture": {"index": _texture(s["spec_image"])}}}
+            used_specular = True
+        materials.append(mat)
+        mat_of[i] = len(materials) - 1
+        return mat_of[i]
+
+    for part in scene["parts"]:
+        pos = part["pos"]
+        acc_pos = _add_acc(_add_bv(pos.tobytes(), gltf.ARRAY_BUFFER), gltf.FLOAT, len(pos), "VEC3",
+                           pos.min(axis=0).tolist(), pos.max(axis=0).tolist())
+        acc_nrm = (_add_acc(_add_bv(part["nrm"].tobytes(), gltf.ARRAY_BUFFER), gltf.FLOAT, len(part["nrm"]), "VEC3")
+                   if part["nrm"] is not None else None)
+        acc_uv = (_add_acc(_add_bv(part["uv"].tobytes(), gltf.ARRAY_BUFFER), gltf.FLOAT, len(part["uv"]), "VEC2")
+                  if part["uv"] is not None else None)
+        acc_liv = (_add_acc(_add_bv(part["uv_livery"].tobytes(), gltf.ARRAY_BUFFER), gltf.FLOAT, len(part["uv_livery"]), "VEC2")
+                   if part["uv_livery"] is not None and any(p["livery"] for p in part["prims"]) else None)
+        primitives: List[gltf.Primitive] = []
+        for p in part["prims"]:
+            idx = p["tris"].ravel()
+            acc_idx = _add_acc(_add_bv(idx.tobytes(), gltf.ELEMENT_ARRAY_BUFFER), gltf.UNSIGNED_SHORT, idx.size, "SCALAR")
+            attrs = gltf.Attributes(POSITION=acc_pos)
+            if acc_nrm is not None:
+                attrs.NORMAL = acc_nrm
+            if acc_liv is not None and p["livery"]:
+                attrs.TEXCOORD_0 = acc_liv
+            elif acc_uv is not None:
+                attrs.TEXCOORD_0 = acc_uv
+            primitives.append(gltf.Primitive(attributes=attrs, indices=acc_idx, mode=gltf.TRIANGLES,
+                                             material=_material(p["material"])))
+        meshes.append(gltf.Mesh(name=part["name"], primitives=primitives))
+        node = gltf.Node(name=part["name"], mesh=len(meshes) - 1)
+        if part["translation"]:
+            node.translation = part["translation"]
+        if part["rotation"]:
+            node.rotation = part["rotation"]
+        if part["scale"]:
+            node.scale = [part["scale"]] * 3
+        nodes.append(node)
+
     group_idx: List[int] = []
-    for name in sorted(groups):
-        nodes.append(gltf.Node(name=name, children=groups[name]))
+    for name in sorted(scene["groups"]):
+        nodes.append(gltf.Node(name=name, children=list(scene["groups"][name])))
         group_idx.append(len(nodes) - 1)
-
-    root_idx = len(nodes)
-    nodes.append(gltf.Node(name=car_name, children=group_idx))
-
-    buf = gltf.Buffer(byteLength=len(bin_data))
-    scene = gltf.Scene(name=car_name, nodes=[root_idx])
+    nodes.append(gltf.Node(name=scene["name"], children=group_idx))
 
     g = gltf.GLTF2(
         scene=0,
-        scenes=[scene],
-        nodes=nodes,
-        meshes=meshes,
-        accessors=accessors,
-        bufferViews=buffer_views,
-        buffers=[buf],
-        materials=materials if materials else None,
-        images=images if images else None,
-        textures=textures_ if textures_ else None,
-        asset=gltf.Asset(
-            version="2.0",
-            generator="pCARS2->GLB Converter v3 (meb_to_glb.py)",
-            extras={"source_game": "Project CARS 2", "car": car_name},
-        ),
+        scenes=[gltf.Scene(name=scene["name"], nodes=[len(nodes) - 1])],
+        nodes=nodes, meshes=meshes, accessors=accessors, bufferViews=buffer_views,
+        buffers=[gltf.Buffer(byteLength=len(bin_data))],
+        materials=materials or None, images=images or None, textures=textures_ or None,
+        asset=gltf.Asset(version="2.0", generator="pCARS2->GLB Converter v4 (meb_to_glb.py)",
+                         extras={"source_game": "Project CARS 2", "car": scene["name"]}),
     )
-    if used_specular_ext[0]:
-        # Optional (not "required"): viewers without it just ignore the
-        # specular colour and still render base colour, normals, roughness.
+    if used_specular:
+        # Optional (not "required"): viewers without it just ignore the specular colour.
         g.extensionsUsed = ["KHR_materials_specular"]
     g.set_binary_blob(bytes(bin_data))
-    g.extras = {"svj_nodes": sorted(groups)}
-    return g
+    g.extras = {"svj_nodes": sorted(scene["groups"])}
+    g.save_binary(out_path)
+    return g.extras["svj_nodes"]
 
 
 def convert_car_to_glb(
@@ -773,12 +769,16 @@ def convert_car_to_glb(
     out_path: str,
     texture_dirs: Optional[List[str]] = None,
     livery: Optional[dict] = None,
+    usd_path: Optional[str] = None,
 ) -> List[str]:
     """
-    Find all suitable .meb files under meb_dir for car_name and convert to GLB.
+    Find all suitable .meb files under meb_dir for car_name and write the model.
+
+    The GLB is written from the scene read out of the game files; when usd_path is given, the OpenUSD
+    file is written from the same scene (svj_usd.write_usd), not converted from the GLB.
     If texture_dirs is None, auto-discover DDS files under meb_dir.
 
-    Returns the SVJ node names created in the GLB (e.g. 'SVJ::body::chassis',
+    Returns the SVJ node names created in the model (e.g. 'SVJ::body::chassis',
     'SVJ::wheel::wheel_fl'), so callers bind only nodes that exist. An empty
     list means the conversion failed.
     """
@@ -812,15 +812,36 @@ def convert_car_to_glb(
     if not transforms:
         print(f"  [WARN] {car_name}: no .vhf hierarchy found - parts not positioned")
 
-    g = _make_glb_from_mebs(meb_files, car_name, texture_dirs, transforms, livery)
-    if g is None:
+    scene = build_scene(meb_files, car_name, texture_dirs, transforms, livery)
+    if scene is None:
         print(f"  [FAIL] {car_name}: no valid geometry")
         return []
 
-    g.save_binary(out_path)
+    nodes = write_glb(scene, out_path)
     size_kb = Path(out_path).stat().st_size / 1024
     print(f"  OK {car_name} -> {Path(out_path).name}  ({size_kb:.0f} KB)")
-    return g.extras["svj_nodes"]
+    if usd_path:
+        usd = _load_usd_writer()
+        if usd is not None:
+            usd.write_usd(scene, usd_path)
+            print(f"  OK {car_name} -> {Path(usd_path).name}  ({Path(usd_path).stat().st_size / 1024:.0f} KB)")
+        else:
+            print("  [NOTE] usd-core is not installed (pip install usd-core): no OpenUSD file written")
+    return nodes
+
+
+def _load_usd_writer():
+    """The sibling svj_usd module when usd-core is installed, else None."""
+    path = _HERE / "svj_usd.py"
+    try:
+        import pxr  # noqa: F401
+    except ImportError:
+        return None
+    spec = importlib.util.spec_from_file_location("svj_usd", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["svj_usd"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -838,6 +859,7 @@ def main():
     ap.add_argument("--car", default=None,
                     help="Car name (GLB root node name)")
     ap.add_argument("--out", default=None, help="Output .glb path")
+    ap.add_argument("--usd", default=None, help="also write this OpenUSD file (.usdz / .usdc / .usda), straight from the same scene")
     ap.add_argument("--no-textures", action="store_true",
                     help="Skip texture embedding (geometry only)")
     args = ap.parse_args()
@@ -847,16 +869,15 @@ def main():
     if args.dir:
         car  = args.car or Path(args.dir).name
         out  = args.out or f"{car}.glb"
-        convert_car_to_glb(car, args.dir, out, tex_dirs)
+        convert_car_to_glb(car, args.dir, out, tex_dirs, None, args.usd)
         return
 
     if args.mebs:
         car = args.car or Path(args.mebs[0]).stem
         out = args.out or f"{car}.glb"
-        g   = _make_glb_from_mebs(args.mebs, car,
-                                   None if args.no_textures else None)
-        if g:
-            g.save_binary(out)
+        scene = build_scene(args.mebs, car, None)
+        if scene:
+            write_glb(scene, out)
             sz = Path(out).stat().st_size / 1024
             print(f"Saved {out}  ({sz:.0f} KB)")
         return
